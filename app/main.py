@@ -1,0 +1,121 @@
+import base64
+import io
+import secrets
+from pathlib import Path
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from uuid import uuid4
+from app.config import settings
+from app.agent import graph
+
+app = FastAPI(
+    title="Medical Agent Educational API",
+    description="An API for interacting with a medical agent using a multi-agent system.",
+    version="1.0.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    history: list[dict[str, str]] = Field(default_factory=list, max_length=10)
+    image_data: str | None = None
+
+
+def auth(authorization: str | None):
+    if settings.api_token and not secrets.compare_digest(
+        authorization or "", f"Bearer {settings.api_token}"
+    ):
+        raise HTTPException(status_code=401, detail="Invalid API token")
+
+
+@app.get("/")
+def read_root():
+    """
+    Root endpoint for health checks.
+    """
+    return {"status": "ok"}
+
+
+@app.get("/api/health")
+def health():
+    return {
+        "status": "ok",
+        "configured": bool(settings.pinecone_api_key),
+        "tavily": bool(settings.tavily_api_key),
+    }
+
+
+@app.post("/api/chat")
+def chat(
+    payload: ChatRequest,
+    authorization: str | None = Header(default=None),
+    conversation_id: str | None = Header(default=None, alias="X-Conversation-ID"),
+):
+    # auth(authorization)
+
+    if not settings.pinecone_api_key:
+        raise HTTPException(503, "Set PINECONE_API_KEY in .env")
+
+    history = [
+        x
+        for x in payload.history
+        if x.get("role") in ("user", "assistant") and isinstance(x.get("content"), str)
+    ][:10]
+
+    # SQLite persistent memory: reuse the same conversation thread
+    thread_id = conversation_id or str(uuid4())
+    config = {"configurable": {"thread_id": thread_id}}
+
+    try:
+        observation = None
+
+        state = graph.invoke(
+            {
+                "question": payload.message,
+                "history": history,
+                "image_description": "",
+                "kb": [],
+                "web": [],
+                "answer": "",
+                "route": "",
+            },
+            config=config,
+        )
+
+        return {
+            "answer": state["answer"],
+            "sources": [
+                {"type": "pdf", "page": x["page"], "score": x["score"]}
+                for x in state["kb"]
+            ]
+            + [
+                {"type": "web", "url": x["url"], "title": x["title"]}
+                for x in state["web"]
+            ],
+            "tools": ["pinecone"]
+            + (
+                ["tavily"]
+                if state["route"] == "web" and settings.tavily_api_key
+                else []
+            )
+            + (["vision"] if observation else []),
+            "conversation_id": thread_id,
+        }
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        print("Chat error:", repr(exc), flush=True)
+        raise HTTPException(
+            502,
+            "AI service failed. Check server logs, credentials, Pinecone index, and connectivity.",
+        )
